@@ -10,9 +10,9 @@ the primary metric is aggregate HR@10 across the datasets configured by GAGC_DAT
 
 ## Execution environment
 
-Server: 8 x A800-SXM4-80GB, 128 CPU cores (two NUMA nodes), ~1 TB RAM.
-Each GRPO trial slot maps to one dedicated GPU (slot_id 0-7 -> CUDA_VISIBLE_DEVICES=slot_id)
-and 16 NUMA-local CPU cores set automatically by execute_trial.
+Use the GPU inventory in Runtime context. Submit each complete candidate group in one
+execute_trial_group call. The executor runs one candidate per GPU slot per wave and
+returns the entire group's results before promotion or state updates.
 
 ## Cold-start
 

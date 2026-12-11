@@ -51,6 +51,8 @@ import gagc.tools as _tools_module
 # Using OpenAI-compatible since langchain_openai is more reliable for tool-use.
 _VOLCENGINE_BASE_URL = "https://ark.cn-beijing.volces.com/api/plan/v3"
 _VOLCENGINE_MODEL    = "glm-5.2[1m]"
+_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+_DEEPSEEK_MODEL = "deepseek-flash"
 
 
 def _resolve_volcengine_api_key(api_key: str | None) -> str:
@@ -83,9 +85,40 @@ Do not use α/β values to rank arms in this mode; they are retained only for lo
 """
 
 
-def _build_model(llm_provider: str, model_id: str, api_key: str | None, base_url: str | None):
+def _build_model(
+    llm_provider: str,
+    model_id: str | None,
+    api_key: str | None,
+    base_url: str | None,
+    *,
+    timeout: float | None = None,
+    max_retries: int | None = None,
+):
     """Construct the LangChain chat model for the given provider."""
     max_tokens = int(os.environ.get("GAGC_LLM_MAX_TOKENS", "4096"))
+    if llm_provider == "deepseek":
+        from langchain_openai import ChatOpenAI
+
+        key = api_key or os.environ.get("DEEPSEEK_API_KEY")
+        if not key:
+            raise RuntimeError("DeepSeek API key not configured. Set DEEPSEEK_API_KEY.")
+        request_options = {}
+        if timeout is not None:
+            request_options["timeout"] = timeout
+        if max_retries is not None:
+            request_options["max_retries"] = max_retries
+        if "use_responses_api" in getattr(ChatOpenAI, "model_fields", {}):
+            request_options["use_responses_api"] = False
+        return ChatOpenAI(
+            model=model_id or _DEEPSEEK_MODEL,
+            api_key=key,
+            base_url=base_url or _DEEPSEEK_BASE_URL,
+            # ChatOpenAI 会重命名普通的 max_tokens 参数，也不保留 reasoning_content。
+            # 通过 extra_body 发送 DeepSeek 的原始字段，并使用官方非思考模式。
+            extra_body={"thinking": {"type": "disabled"}, "max_tokens": max_tokens},
+            **request_options,
+        )
+    model_id = model_id or _VOLCENGINE_MODEL
     if llm_provider == "volcengine":
         # VolcEngine Ark is OpenAI-compatible — use ChatOpenAI, not ChatAnthropic.
         from langchain_openai import ChatOpenAI
@@ -275,7 +308,7 @@ def _seed_thompson_state(store: Any, default_state: Any) -> None:
 def create_gagc_agent(
     # ── LLM ─────────────────────────────────────────────────────────
     llm_provider: str = "volcengine",
-    model_id: str = _VOLCENGINE_MODEL,
+    model_id: str | None = None,
     api_key: str | None = None,
     base_url: str | None = None,
     # ── Task ────────────────────────────────────────────────────────
@@ -298,10 +331,10 @@ def create_gagc_agent(
     """Build and return the RecHarness orchestrator as a compiled deep agent.
 
     Args:
-        llm_provider: 'volcengine' (default, GLM-5.1) | 'anthropic' | any deepagents provider string.
-        model_id: Model name. Default 'glm-5.2' for VolcEngine.
-        api_key: API key. For VolcEngine, read from VOLCENGINE_API_KEY env var if not passed.
-        base_url: Override base URL. VolcEngine URL is bundled as default.
+        llm_provider: 'volcengine' (default) | 'deepseek' | 'anthropic' | any deepagents provider string.
+        model_id: 模型名。DeepSeek 默认 deepseek-flash，VolcEngine 默认 glm-5.2[1m]。
+        api_key: 可选。未传入时，从所选 Provider 的环境变量读取。
+        base_url: 可选，覆盖所选 Provider 的默认地址。
         data_dir: Directory with *_train.txt and *_valid.txt files.
         test_dir: Directory with *_test.txt files (defaults to data_dir).
         cold_start: Template name — 'popular' | 'sasrec' | 'gru4rec' | 'bert4rec'.
@@ -325,14 +358,20 @@ def create_gagc_agent(
     _enable_claude_backend_by_default()
 
     # --- hardware config ---
+    if num_gpus < 1 or (gpu_ids and (len(gpu_ids) != num_gpus or len(set(gpu_ids)) != num_gpus)):
+        raise ValueError("num_gpus must match the number of distinct GPU IDs")
+    allowed_cpu_ids = tuple(sorted(os.sched_getaffinity(0))[:num_cpus]) if hasattr(os, "sched_getaffinity") else ()
     _tools_module._SERVER_CONFIG = ServerConfig(
         num_gpus=num_gpus,
         num_cpus=num_cpus,
         cpus_per_trial=num_cpus // num_gpus,
         gpu_ids=gpu_ids or [],
+        allowed_cpu_ids=allowed_cpu_ids,
     )
-    _tools_module._DATA_DIR = data_dir
-    _tools_module._TEST_DIR = test_dir or data_dir
+    # Claude 在独立候选目录中启动，数据路径必须从启动目录解析。
+    _tools_module._BENCHMARK_MODE = "amazon_reviews"
+    _tools_module._DATA_DIR = os.path.abspath(data_dir)
+    _tools_module._TEST_DIR = os.path.abspath(test_dir or data_dir)
     _tools_module._LOGS_ROOT = os.path.abspath(logs_root)
     _tools_module._WORKSPACE_ROOT = os.path.abspath(workspace_root)
     _tools_module._ROUTING_POLICY = "thompson" if use_thompson_sampling else "textual_gradient"

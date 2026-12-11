@@ -5,11 +5,14 @@ import hashlib
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
+
+from gagc.api_diagnostics import claude_api_failure, redact_credentials
 
 
 ValidationCallback = Callable[[], Optional[str]]
@@ -29,6 +32,7 @@ class ClaudeAttempt:
     stderr_tail: str = ""
     claude_stdout_tail: str = ""
     claude_stderr_tail: str = ""
+    api_failure: str | None = None
 
 
 @dataclass
@@ -87,6 +91,23 @@ def _run_claude_subprocess(
     last_exc: OSError | None = None
     for spawn_attempt in range(_ENOEXEC_MAX_RETRIES):
         try:
+            if os.name == "posix":
+                # 超时时回收 Claude 及其训练子进程，然后才允许复用这张卡。
+                with subprocess.Popen(
+                    command, cwd=cwd, env=env, stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    start_new_session=True,
+                ) as proc:
+                    try:
+                        stdout, stderr = proc.communicate(prompt, timeout=timeout)
+                    except BaseException:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        proc.wait()
+                        raise
+                    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
             return subprocess.run(
                 command,
                 cwd=cwd,
@@ -131,21 +152,21 @@ def run_claude_code_trial(
     os.makedirs(artifact_dir, exist_ok=True)
 
     max_attempts = _coerce_int(
-        spec_data.get("claude_attempts", os.getenv("GAGC_CLAUDE_ATTEMPTS", "3")),
+        spec_data.get("claude_attempts", env.get("GAGC_CLAUDE_ATTEMPTS", "3")),
         default=3,
         low=1,
         high=10,
     )
-    claude_bin = str(spec_data.get("claude_bin") or os.getenv("GAGC_CLAUDE_BIN") or "claude")
-    claude_model = str(spec_data.get("claude_model") or os.getenv("GAGC_CLAUDE_MODEL") or "")
+    claude_bin = str(spec_data.get("claude_bin") or env.get("GAGC_CLAUDE_BIN") or "claude")
+    claude_model = str(spec_data.get("claude_model") or env.get("GAGC_CLAUDE_MODEL") or "")
     permission_mode = str(
         spec_data.get("claude_permission_mode")
-        or os.getenv("GAGC_CLAUDE_PERMISSION_MODE")
+        or env.get("GAGC_CLAUDE_PERMISSION_MODE")
         or "acceptEdits"
     )
     allowed_tools = str(
         spec_data.get("claude_allowed_tools")
-        or os.getenv("GAGC_CLAUDE_ALLOWED_TOOLS")
+        or env.get("GAGC_CLAUDE_ALLOWED_TOOLS")
         or "Bash Edit Read Write Glob Grep"
     ).strip()
     allowed_files = _normalise_allowed_files(spec_data, benchmark_mode)
@@ -185,16 +206,26 @@ def run_claude_code_trial(
         attempt_start = time.time()
         try:
             proc = _run_claude_subprocess(command, trial_dir, env, prompt, hard_timeout)
+            cli_stdout = redact_credentials(proc.stdout, env)
+            cli_stderr = redact_credentials(proc.stderr, env)
+            try:
+                cli_result = json.loads(proc.stdout)
+            except ValueError:
+                cli_result = None
+            cli_failed = proc.returncode != 0 or (
+                isinstance(cli_result, dict) and cli_result.get("is_error") is True
+            )
             attempt = ClaudeAttempt(
                 attempt=attempt_idx,
-                command=_redact_command(command),
+                command=[redact_credentials(arg, env) for arg in command],
                 returncode=proc.returncode,
                 wall_time_secs=time.time() - attempt_start,
-                claude_stdout_tail=proc.stdout[-3000:],
-                claude_stderr_tail=proc.stderr[-2000:],
+                claude_stdout_tail=cli_stdout[-3000:],
+                claude_stderr_tail=cli_stderr[-2000:],
+                api_failure=claude_api_failure(cli_stdout, cli_stderr) if cli_failed else None,
             )
         except FileNotFoundError:
-            last_error = f"claude binary not found: {claude_bin}"
+            last_error = "claude binary not found: " + redact_credentials(claude_bin, env)
             return ClaudeTrialOutcome(
                 success=False,
                 wall_time_secs=time.time() - start,
@@ -208,13 +239,14 @@ def run_claude_code_trial(
             last_error = "claude_code_timeout"
             attempt = ClaudeAttempt(
                 attempt=attempt_idx,
-                command=_redact_command(command),
+                command=[redact_credentials(arg, env) for arg in command],
                 returncode=None,
                 wall_time_secs=time.time() - attempt_start,
                 timed_out=True,
                 error=last_error,
-                claude_stdout_tail=_decode_maybe(exc.stdout)[-3000:],
-                claude_stderr_tail=_decode_maybe(exc.stderr)[-2000:],
+                claude_stdout_tail=redact_credentials(_decode_maybe(exc.stdout), env)[-3000:],
+                claude_stderr_tail=redact_credentials(_decode_maybe(exc.stderr), env)[-2000:],
+                api_failure="timeout",
             )
             attempts.append(attempt)
             break
@@ -223,7 +255,7 @@ def run_claude_code_trial(
             # _run_claude_subprocess: the claude binary did not recover (e.g. a
             # broken in-place update). Fail the trial cleanly instead of letting
             # the OSError escape to the trial-group caller.
-            last_error = f"claude binary not executable (errno {exc.errno}): {claude_bin}"
+            last_error = f"claude binary not executable (errno {exc.errno}): " + redact_credentials(claude_bin, env)
             return ClaudeTrialOutcome(
                 success=False,
                 wall_time_secs=time.time() - start,
@@ -233,7 +265,7 @@ def run_claude_code_trial(
                 changed_files=_changed_files(base_snapshot, _snapshot_workspace(trial_dir)),
             )
 
-        stdout, stderr, train_rc = _read_training_artifacts(artifact_dir)
+        stdout, stderr, train_rc = _read_training_artifacts(artifact_dir, env)
         attempt.train_returncode = train_rc
         attempt.stdout_tail = stdout[-3000:]
         attempt.stderr_tail = stderr[-2000:]
@@ -248,9 +280,12 @@ def run_claude_code_trial(
             benchmark_mode=benchmark_mode,
         )
         claude_error = None
-        if proc.returncode != 0:
-            claude_error = f"claude exited with code {proc.returncode}: {proc.stderr[-1000:]}"
+        if cli_failed:
+            category = attempt.api_failure or "cli_error"
+            claude_error = f"claude {category} (exit {proc.returncode}): {cli_stderr[-1000:]}"
         combined_error = _first_error(claude_error, validation_error, boundary_error, metric_error)
+        if combined_error:
+            combined_error = redact_credentials(combined_error, env)
         attempt.validation_error = combined_error
         attempts.append(attempt)
 
@@ -272,8 +307,9 @@ def run_claude_code_trial(
         last_error = combined_error
         feedback = _build_feedback(combined_error, stdout, stderr, attempt)
 
-    stdout, stderr, _ = _read_training_artifacts(artifact_dir)
+    stdout, stderr, _ = _read_training_artifacts(artifact_dir, env)
     changed_files = _changed_files(base_snapshot, _snapshot_workspace(trial_dir))
+    _write_attempt_log(artifact_dir, attempts, changed_files)
     return ClaudeTrialOutcome(
         success=False,
         wall_time_secs=time.time() - start,
@@ -414,9 +450,18 @@ def _default_train_command(env: dict[str, str]) -> str:
     return f"{prefix} {python_bin} train.py".strip()
 
 
-def _read_training_artifacts(artifact_dir: str) -> tuple[str, str, int | None]:
-    stdout = _read_text(os.path.join(artifact_dir, "train_stdout.log"))
-    stderr = _read_text(os.path.join(artifact_dir, "train_stderr.log"))
+def _read_training_artifacts(artifact_dir: str, env: dict[str, str]) -> tuple[str, str, int | None]:
+    def read_log(name: str) -> str:
+        path = os.path.join(artifact_dir, name)
+        raw = _read_text(path)
+        sanitized = redact_credentials(raw, env)
+        if sanitized != raw:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(sanitized)
+        return sanitized
+
+    stdout = read_log("train_stdout.log")
+    stderr = read_log("train_stderr.log")
     rc_raw = _read_text(os.path.join(artifact_dir, "train_returncode.txt")).strip()
     try:
         returncode = int(rc_raw.splitlines()[-1]) if rc_raw else None
@@ -532,10 +577,3 @@ def _decode_maybe(value: Any) -> str:
     if isinstance(value, bytes):
         return value.decode(errors="replace")
     return str(value)
-
-
-def _redact_command(command: list[str]) -> list[str]:
-    redacted = list(command)
-    if redacted:
-        redacted[-1] = redacted[-1][:2000]
-    return redacted

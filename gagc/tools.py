@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from copy import deepcopy
 from typing import Any
 
+from gagc.api_diagnostics import redact_credentials
 from gagc.grpo import (
     COMPOSITE_ARMS,
     GR_COMPOSITE_ARMS,
@@ -103,8 +104,15 @@ class ServerConfig:
         0: list(range(0, 32)) + list(range(64, 96)),
         1: list(range(32, 64)) + list(range(96, 128)),
     })
+    allowed_cpu_ids: tuple[int, ...] = ()
 
     def cpu_set_for_slot(self, slot_id: int) -> list[int]:
+        if self.allowed_cpu_ids:
+            # 按容器实际允许的编号切分，最后一个 Slot 也获得余下的 CPU。
+            total = len(self.allowed_cpu_ids)
+            start = slot_id * total // self.num_gpus
+            end = (slot_id + 1) * total // self.num_gpus
+            return list(self.allowed_cpu_ids[start:end])
         slots_per_node = max(self.num_gpus // 2, 1)
         node = 0 if slot_id < max(self.num_gpus // 2, 1) else 1
         node_cpus = self.numa_map[node]
@@ -267,7 +275,8 @@ def _write_json_log(relative_path: str, payload: dict[str, Any]) -> None:
         path = os.path.join(_LOGS_ROOT, relative_path)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
-            json.dump(_json_safe(payload), f, indent=2, ensure_ascii=False)
+            serialized = json.dumps(_json_safe(payload), indent=2, ensure_ascii=False)
+            f.write(redact_credentials(serialized, os.environ))
     except Exception:
         # Logging must never break optimisation.
         pass
@@ -1895,7 +1904,9 @@ def execute_trial(
             if _BENCHMARK_MODE == "kuairec":
                 val_score, convergence_trace, val_metrics = _run_kuairec_eval(stdout)
             else:
-                val_score, convergence_trace, val_metrics = _run_benchmark_eval(predict_path, stdout)
+                val_score, convergence_trace, val_metrics = _run_benchmark_eval(
+                    predict_path, stdout, env, hard_timeout
+                )
         claude_log_group = str(spec.extra.get("trial_group_id") or "unknown_group")
         claude_log_trial = str(spec.extra.get("trial_id") or slot_id)
         _write_json_log(
@@ -1986,10 +1997,11 @@ def execute_trial(
     try:
         proc = subprocess.run(
             [sys.executable, train_path],
-            capture_output=True, timeout=hard_timeout, env=env, preexec_fn=_set_affinity,
+            capture_output=True, timeout=hard_timeout, env=env,
+            preexec_fn=_set_affinity if hasattr(os, "sched_setaffinity") else None,
         )
-        stdout = proc.stdout.decode(errors="replace")
-        stderr = proc.stderr.decode(errors="replace")
+        stdout = redact_credentials(proc.stdout.decode(errors="replace"), env)
+        stderr = redact_credentials(proc.stderr.decode(errors="replace"), env)
         stdout_tail = stdout[-3000:] if len(stdout) > 3000 else stdout
         stderr_tail = stderr[-2000:] if len(stderr) > 2000 else stderr
 
@@ -2006,7 +2018,7 @@ def execute_trial(
             else:
                 predict_script = predict_path
                 bench_score, convergence_trace, val_metrics = \
-                    _run_benchmark_eval(predict_script, stdout)
+                    _run_benchmark_eval(predict_script, stdout, env, hard_timeout)
             val_score = bench_score
 
     except subprocess.TimeoutExpired:
@@ -2066,7 +2078,7 @@ def _parse_gr_convergence_trace(stdout: str) -> list[float]:
 
 
 def _run_benchmark_eval(
-    predict_script: str, stdout: str
+    predict_script: str, stdout: str, env: dict[str, str], timeout: float,
 ) -> tuple[float, list[float], dict | None]:
     convergence_trace = _parse_convergence_trace(stdout)
     if not os.path.isfile(predict_script):
@@ -2077,18 +2089,9 @@ def _run_benchmark_eval(
     val_metrics: dict | None = None
 
     try:
-        from gagc.benchmarks.amazon_reviews.harness import evaluate_val_fast
-        from gagc.benchmarks.amazon_reviews.task import active_datasets
-        val_result = evaluate_val_fast(
-            predict_script=predict_script,
-            data_dir=_DATA_DIR,
-            max_eval_users=200,
-            datasets=active_datasets(),
-            verbose=False,
-        )
-        primary_metric = os.getenv("GAGC_PRIMARY_METRIC", "HR@10").strip() or "HR@10"
-        val_hr10 = float(val_result.aggregate.get(primary_metric, val_result.primary_metric))
-        val_metrics = {ds: r.metrics for ds, r in val_result.per_dataset.items()}
+        result = _amazon_eval_subprocess(predict_script, env, timeout, mode="val")
+        val_hr10 = result["score"]
+        val_metrics = result["per_dataset"]
         if not convergence_trace:
             convergence_trace = [val_hr10]
     except Exception:
@@ -3157,7 +3160,7 @@ def execute_trial_group(
     except OSError:
         incumbent_predict_content = ""
 
-    def _run_one(idx: int, spec_data: dict) -> tuple[int, str, dict[str, str]]:
+    def _run_one(idx: int, spec_data: dict, slot_id: int) -> tuple[int, str, dict[str, str]]:
         slot_dir = os.path.join(workspace_dir, f"_trial_{idx}")
         slot_script = os.path.join(slot_dir, "train.py")
         slot_predict = os.path.join(slot_dir, "predict.py")
@@ -3180,11 +3183,12 @@ def execute_trial_group(
             slot_spec_data = deepcopy(spec_data)
             slot_spec_data["trial_group_id"] = trial_group_id
             slot_spec_data["trial_id"] = idx
+            slot_spec_data["slot_id"] = slot_id
             result = execute_trial(
                 spec_json=json.dumps(slot_spec_data),
                 script_path=slot_script,
                 timeout_multiplier=timeout_multiplier,
-                slot_id=idx,
+                slot_id=slot_id,
             )
             try:
                 with open(slot_script, "r", encoding="utf-8") as f:
@@ -3204,12 +3208,21 @@ def execute_trial_group(
         return idx, result, mutated_payload
 
     group_start = time.time()
-    with ThreadPoolExecutor(max_workers=len(specs)) as pool:
-        futures = {pool.submit(_run_one, i, s): i for i, s in enumerate(specs)}
-        for fut in as_completed(futures):
-            idx, result_json, mutated_payload = fut.result()
-            results[idx] = result_json
-            mutated_payloads[idx] = mutated_payload
+    wave_size = len(specs)
+    if _BENCHMARK_MODE == "amazon_reviews":
+        wave_size = min(wave_size, _SERVER_CONFIG.num_gpus)
+    # 每个 Wave 只分配真实 Slot。等待整批结束后才复用 Slot，仍返回同一个 Group。
+    with ThreadPoolExecutor(max_workers=wave_size) as pool:
+        for offset in range(0, len(specs), wave_size):
+            wave = specs[offset:offset + wave_size]
+            futures = [
+                pool.submit(_run_one, offset + slot_id, spec, slot_id)
+                for slot_id, spec in enumerate(wave)
+            ]
+            for fut in as_completed(futures):
+                idx, result_json, mutated_payload = fut.result()
+                results[idx] = result_json
+                mutated_payloads[idx] = mutated_payload
     group_wall_time_secs = time.time() - group_start
 
     parsed_results = [json.loads(r) for r in results if r is not None]
@@ -3441,24 +3454,32 @@ def _final_runtime_env(slot_id: int = 0) -> dict[str, str]:
     return env
 
 
-def _amazon_final_metrics(predict_script: str) -> tuple[float | None, dict | None, dict | None, str | None]:
-    try:
-        from gagc.benchmarks.amazon_reviews.harness import evaluate
-        from gagc.benchmarks.amazon_reviews.task import active_datasets
+def _amazon_eval_subprocess(
+    predict_script: str, env: dict[str, str], timeout: float, *, mode: str
+) -> dict:
+    # CUDA 可见设备由进程启动时的环境决定，不能在线程中切换。
+    request = {
+        "predict_script": os.path.abspath(predict_script),
+        "data_dir": os.path.abspath(_DATA_DIR),
+        "test_dir": os.path.abspath(_TEST_DIR),
+        "mode": mode,
+    }
+    proc = subprocess.run(
+        [sys.executable, "-m", "gagc.benchmarks.amazon_reviews.eval_worker"],
+        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        env=env, input=json.dumps(request), text=True, capture_output=True, timeout=timeout,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(redact_credentials(proc.stderr, env)[-2000:])
+    return json.loads(proc.stdout)
 
-        primary_metric = os.getenv("GAGC_PRIMARY_METRIC", "HR@10").strip() or "HR@10"
-        result = evaluate(
-            predict_script=predict_script,
-            data_dir=_DATA_DIR,
-            test_dir=_TEST_DIR,
-            datasets=active_datasets(),
-            mode="test",
-            max_eval_users=10000,
-            verbose=False,
-        )
-        score = float(result.aggregate.get(primary_metric, result.primary_metric))
-        metrics = {ds: r.metrics for ds, r in result.per_dataset.items()}
-        return score, metrics, dict(result.aggregate), None
+
+def _amazon_final_metrics(
+    predict_script: str, env: dict[str, str], timeout: float
+) -> tuple[float | None, dict | None, dict | None, str | None]:
+    try:
+        result = _amazon_eval_subprocess(predict_script, env, timeout, mode="test")
+        return result["score"], result["per_dataset"], result["aggregate"], None
     except Exception as exc:
         return None, None, None, str(exc)
 
@@ -3584,8 +3605,8 @@ def evaluate_final_incumbent(
     except subprocess.TimeoutExpired:
         error = "timeout"
 
-    stdout = "" if proc is None else proc.stdout.decode(errors="replace")
-    stderr = "" if proc is None else proc.stderr.decode(errors="replace")
+    stdout = "" if proc is None else redact_credentials(proc.stdout.decode(errors="replace"), env)
+    stderr = "" if proc is None else redact_credentials(proc.stderr.decode(errors="replace"), env)
     if proc is not None and proc.returncode != 0:
         error = stderr[-2000:] if len(stderr) > 2000 else stderr
 
@@ -3599,7 +3620,9 @@ def evaluate_final_incumbent(
             report_metrics = _kuairec_report_metrics(test_metrics)
             report_table_markdown = None
         else:
-            test_score, test_metrics, aggregate_metrics, metric_error = _amazon_final_metrics(predict_path)
+            test_score, test_metrics, aggregate_metrics, metric_error = _amazon_final_metrics(
+                predict_path, env, timeout
+            )
             report_metrics = _amazon_report_metrics(test_metrics)
             report_table_markdown = _amazon_report_table_markdown(report_metrics)
         error = metric_error
